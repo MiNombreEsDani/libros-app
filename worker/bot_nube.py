@@ -220,8 +220,8 @@ def _send_book(path: Path, to: str, subject: str) -> None:
 async def send_email(path: Path, to: str, req: dict) -> bool:
     size_mb = path.stat().st_size / 1024 / 1024
     if size_mb > MAX_MB:
-        await step(req, f"⚠️ El archivo pesa {size_mb:.1f} MB y el correo admite {MAX_MB} MB; no se puede enviar.",
-                   estado="error")
+        await step(req, f"⚠️ El archivo pesa {size_mb:.1f} MB y el correo solo permite enviar hasta {MAX_MB} MB, "
+                        f"así que no puedo mandarlo al Kindle. Puedes descargarlo tú desde el grupo.", estado="error")
         return False
     if not EMAIL_READY:
         await step(req, "📦 Libro localizado. Se enviará en cuanto el correo del bot esté activo.", estado="descargado")
@@ -248,22 +248,51 @@ async def send_email(path: Path, to: str, req: dict) -> bool:
 # --------------------------------------------------------------------------
 # Telegram (tu cuenta)
 # --------------------------------------------------------------------------
+def size_mb(msg) -> float:
+    return ((msg.file.size if msg.file else 0) or 0) / 1024 / 1024
+
+
+def fits(msg) -> bool:
+    return size_mb(msg) <= MAX_MB
+
+
 async def search_group(user, group, titulo: str, autor: str, req: dict):
-    best, best_pts = None, -1
+    """Devuelve (mejor archivo que cabe en el correo, mejor archivo demasiado grande).
+
+    Entre las versiones del libro elige la que mejor coincide Y pesa 25 MB o menos.
+    Si solo hay versiones más grandes, devuelve la mejor de ellas para poder explicarlo.
+    """
+    best_fit = best_big = None
+    fit_pts = big_pts = -1
+
+    def consider(m):
+        nonlocal best_fit, best_big, fit_pts, big_pts
+        if not is_book(m):
+            return
+        pts = score(m, titulo, autor)
+        if pts is None:
+            return
+        if fits(m):
+            if pts > fit_pts:
+                best_fit, fit_pts = m, pts
+        elif pts > big_pts:
+            best_big, big_pts = m, pts
+
     async for m in user.iter_messages(group, search=titulo, filter=InputMessagesFilterDocument, limit=200):
-        if is_book(m):
-            pts = score(m, titulo, autor)
-            if pts is not None and pts > best_pts:
-                best, best_pts = m, pts
-    if best:
-        return best
+        consider(m)
+    if best_fit:
+        return best_fit, best_big
     await step(req, "🔁 Revisando a fondo los últimos archivos del grupo…")
     async for m in user.iter_messages(group, filter=InputMessagesFilterDocument, limit=SCAN_LIMIT):
-        if is_book(m):
-            pts = score(m, titulo, autor)
-            if pts is not None and pts > best_pts:
-                best, best_pts = m, pts
-    return best
+        consider(m)
+    return best_fit, best_big
+
+
+def demasiado_grande_txt(msg) -> str:
+    return (f"⚠️ He encontrado el libro, pero solo en un archivo de {size_mb(msg):.1f} MB "
+            f"(«{file_name(msg)}»), y el correo solo permite enviar hasta {MAX_MB} MB. "
+            f"No puedo mandarlo al Kindle. Puedes descargarlo tú desde el grupo, o pedirlo otra vez "
+            f"más adelante por si alguien sube una versión más ligera.")
 
 
 async def download_and_send(user, msg, req: dict, to: str) -> None:
@@ -295,10 +324,14 @@ async def handle_request(user, group, p: dict) -> None:
         return
     await step(req, f"🔎 Buscando «{titulo}»{' de ' + autor if autor else ''} en los archivos del grupo…",
                estado="buscando")
-    found = await search_group(user, group, titulo, autor, req)
+    found, too_big = await search_group(user, group, titulo, autor, req)
     if found:
-        await step(req, f"📗 ¡Encontrado! «{file_name(found)}»")
+        extra = f" (había otra versión de {size_mb(too_big):.0f} MB, demasiado grande para el correo)" if too_big else ""
+        await step(req, f"📗 ¡Encontrado! «{file_name(found)}»{extra}")
         await download_and_send(user, found, req, p["kindle_email"])
+        return
+    if too_big:
+        await step(req, demasiado_grande_txt(too_big), estado="error", archivo_msg_id=too_big.id)
         return
     text = REQUEST_TEMPLATE.format(titulo=titulo, autor=autor or "—", formato=REQUEST_FORMAT)
     sent = await user.send_message(group, text)
@@ -340,6 +373,10 @@ async def watch_group(user, group) -> None:
             for p in list(pendientes):
                 if m.reply_to_msg_id == p.get("request_msg_id") or score(m, p["titulo"], p.get("autor") or "") is not None:
                     req = {"pedido_id": p["id"], "tg_id": p["tg_id"], "titulo": p["titulo"]}
+                    if not fits(m):
+                        await step(req, f"⚠️ Han publicado «{p['titulo']}», pero el archivo pesa {size_mb(m):.1f} MB "
+                                        f"y el correo solo permite {MAX_MB} MB. Sigo esperando por si suben una versión más ligera.")
+                        break
                     await step(req, f"🎉 ¡Han publicado «{p['titulo']}» en el grupo!")
                     await download_and_send(user, m, req, destino_posterior(p))
                     pendientes.remove(p)
